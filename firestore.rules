@@ -1,0 +1,148 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Basic helpers
+    function isSignedIn() { return request.auth != null; }
+    function isValidId(id) { return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$'); }
+    function incoming() { return request.resource.data; }
+    function existing() { return resource.data; }
+    function isOwner(userId) { return isSignedIn() && request.auth.uid == userId; }
+
+    function isMemberOf(workspaceId) {
+      return isSignedIn() && (request.auth.uid in get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.members);
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    match /users/{userId} {
+      function isValidUser(data) {
+        return data.size() >= 2 && data.size() <= 6
+          && data.email is string && data.email.size() > 0 && data.email.size() <= 200
+          && data.createdAt is timestamp
+          && data.get('displayName', '') is string
+          && (data.get('currentWorkspaceId', '') is string);
+      }
+      allow get: if isSignedIn();
+      allow list: if isSignedIn();
+      allow create: if isOwner(userId) && isValidId(userId) && isValidUser(incoming());
+      allow update: if isOwner(userId) && isValidId(userId) && isValidUser(incoming())
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'currentWorkspaceId']);
+    }
+
+    match /workspaces/{workspaceId} {
+      function isValidWorkspace(data) {
+        return data.keys().hasAll(['name', 'members', 'invites', 'ownerId', 'createdAt'])
+        && data.name is string && data.name.size() > 0 && data.name.size() <= 200
+        && data.members is list && data.members.size() > 0 && data.members.size() <= 100
+        && data.invites is list && data.invites.size() <= 50
+        && data.ownerId is string && data.ownerId.size() <= 128
+        && data.createdAt is timestamp;
+      }
+      
+      allow get: if isSignedIn();
+      allow list: if isSignedIn() && (request.auth.uid in resource.data.members || (request.auth.token.email != null && request.auth.token.email in resource.data.invites));
+      
+      allow create: if isSignedIn() && isValidId(workspaceId) && isValidWorkspace(incoming())
+        && incoming().ownerId == request.auth.uid
+        && request.auth.uid in incoming().members
+        && incoming().createdAt == request.time;
+        
+      allow update: if isSignedIn() && isValidId(workspaceId) && isValidWorkspace(incoming())
+        // allow members to update name, adding members, sending invites
+        && request.auth.uid in existing().members
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'members', 'invites'])
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt;
+        
+      allow delete: if isSignedIn() && isValidId(workspaceId) && existing().ownerId == request.auth.uid;
+    }
+
+    match /files/{fileId} {
+      function isValidFile(data) {
+        return data.keys().hasAll(['name', 'url', 'size', 'creatorId', 'workspaceId', 'createdAt'])
+          && data.name is string && data.name.size() > 0 && data.name.size() <= 200
+          && data.url is string && data.url.size() > 0 && data.url.size() <= 1000
+          && data.size is number
+          && data.creatorId is string && data.creatorId.size() <= 128
+          && data.workspaceId is string && data.workspaceId.size() > 0
+          && data.createdAt is timestamp;
+      }
+      allow get: if isMemberOf(resource.data.workspaceId);
+      allow list: if isMemberOf(resource.data.workspaceId);
+      allow create: if isMemberOf(incoming().workspaceId) && isValidId(fileId) && isValidFile(incoming())
+        && incoming().creatorId == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow delete: if isMemberOf(existing().workspaceId) && existing().creatorId == request.auth.uid;
+    }
+
+    match /tasks/{taskId} {
+      function isValidTask(data) {
+        return data.keys().hasAll(['title', 'status', 'creatorId', 'workspaceId', 'createdAt', 'updatedAt'])
+        && data.title is string && data.title.size() > 0 && data.title.size() <= 200
+        && data.workspaceId is string && data.workspaceId.size() > 0
+        && (data.get('deadline', '') is string)
+        && data.status is string && (data.status == 'Done' || data.status == 'In Progress')
+        && data.creatorId is string && data.creatorId.size() <= 128
+        && (data.get('creatorName', '') is string)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+      }
+      allow get: if isMemberOf(resource.data.workspaceId);
+      allow list: if isMemberOf(resource.data.workspaceId);
+      allow create: if isMemberOf(incoming().workspaceId) && isValidId(taskId) && isValidTask(incoming()) 
+        && incoming().creatorId == request.auth.uid 
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      // Allow any team member to update the status of a task
+      allow update: if isMemberOf(existing().workspaceId) && isValidId(taskId) && isValidTask(incoming())
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'title', 'deadline', 'updatedAt'])
+        && incoming().creatorId == existing().creatorId
+        && incoming().workspaceId == existing().workspaceId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      // Only creator can delete
+      allow delete: if isMemberOf(existing().workspaceId) && isValidId(taskId) && existing().creatorId == request.auth.uid;
+    }
+
+    match /messages/{messageId} {
+      function isValidMessage(data) {
+        return data.keys().hasAll(['text', 'senderId', 'senderName', 'workspaceId', 'timestamp'])
+        && data.text is string && data.text.size() > 0 && data.text.size() <= 2000
+        && data.workspaceId is string && data.workspaceId.size() > 0
+        && data.senderId is string && data.senderId.size() <= 128
+        && data.senderName is string && data.senderName.size() <= 128
+        && data.timestamp is timestamp;
+      }
+      allow get: if isMemberOf(resource.data.workspaceId);
+      allow list: if isMemberOf(resource.data.workspaceId);
+      allow create: if isMemberOf(incoming().workspaceId) && isValidId(messageId) && isValidMessage(incoming())
+        && incoming().senderId == request.auth.uid
+        && incoming().timestamp == request.time;
+    }
+
+    match /calendar/{eventId} {
+      function isValidEvent(data) {
+        return data.keys().hasAll(['title', 'date', 'creatorId', 'workspaceId', 'createdAt'])
+        && data.title is string && data.title.size() > 0 && data.title.size() <= 200
+        && data.workspaceId is string && data.workspaceId.size() > 0
+        && data.date is string && data.date.size() <= 128
+        && data.creatorId is string && data.creatorId.size() <= 128
+        && data.createdAt is timestamp;
+      }
+      allow get: if isMemberOf(resource.data.workspaceId);
+      allow list: if isMemberOf(resource.data.workspaceId);
+      allow create: if isMemberOf(incoming().workspaceId) && isValidId(eventId) && isValidEvent(incoming())
+        && incoming().creatorId == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update: if isMemberOf(existing().workspaceId) && isValidId(eventId) && isValidEvent(incoming())
+        && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'date'])
+        && incoming().creatorId == existing().creatorId
+        && incoming().workspaceId == existing().workspaceId
+        && incoming().createdAt == existing().createdAt;
+      allow delete: if isMemberOf(existing().workspaceId) && isValidId(eventId) && existing().creatorId == request.auth.uid;
+    }
+  }
+}
+
